@@ -613,3 +613,280 @@ Engine 实现了多层异常恢复：
    - 写入临时文件 → 重命名为正式文件
    - Block 保存前备份旧文件 (`.old` 后缀)
    - 防止写入过程中崩溃导致文件损坏
+
+---
+
+## 12. Q&A
+
+### Q1: TaskProcess.h 是做什么的？
+
+TaskProcess.h 是 MoldAI **作业/任务系统的核心数据模型层**，被 Engine 和 Task 两个进程共享。5571 行纯头文件库。主要包含：
+
+- **数据模型定义**：`JobFullInfo_s`、`TaskGraph_s`、`Task_s`、`JobFeedBack_s`、`JobInfo_s`、`RunInfo_s`、`ATTimeSummary_s` 等
+- **任务图调度逻辑**：`GetFirstPendingTaskId()`、`IsTaskComplete()`、`GetProgress()` 等
+- **序列化方法**：每个 struct 自带 `load()` / `save()` / `WriteToBin()` / `LoadFromBin()`
+- **IPC 机制**：`load_with_retry()` 通过 `.lock` 文件实现跨进程安全读写
+- **作业类型识别**：`GetJobType()` 解析作业名中的关键字判断 JOB_AT / JOB_TILE / JOB_BATCH
+- **进度模型**：8 个 AT 步骤 (GenTasks → Reconstruction) 的进度区间映射
+
+---
+
+### Q2: TaskProcess.h 如何与文件系统协同工作？
+
+**数据模型直接在内存结构体和磁盘文件之间双向转换，文件系统本身就是 Engine 和 Task 之间的 IPC 通道。**
+
+每个核心 struct 自带 `load()` / `save()` / `WriteToBin()` / `LoadFromBin()` 方法。Engine 和 Task 两个进程通过读写同一套文件来通信：
+
+- **Job 文件 (J_\*.bin)**：Engine 读写，用于状态机驱动。Task 只读，用于获取任务信息
+- **Feedback 文件 (JF_\*.bin)**：Task 通过 `cbProgress()` 写，Engine 通过 `load_with_retry()` 读（带 `.lock` 互斥，最多重试 3 次 × 200ms）
+- **Task 定义文件 (TI_\*.bin)**：Engine 写，作为命令行参数传给 MoldAITask.exe
+
+关键设计：`load_with_retry()` 在读取 Feedback 前先获取 `.lock` 排他锁，防止读到 Task 正在写一半的脏数据。
+
+---
+
+### Q3: JobFullInfo_s 会被保存成为文件吗？
+
+**是的，磁盘上的 `J_<作业名>.bin` 文件就是 `JobFullInfo_s` 的持久化形态。**
+
+```cpp
+// 保存：JobFullInfo_s::save() → WriteToBin() → JobListFile::Serialize() → J_*.bin
+// 加载：构造函数直接调 load()
+JobFullInfo_s jobinfo(".../Running/J_20250527_SC.bin");  // 构造即加载
+jobinfo.save(".../Completed/J_20250527_SC.bin");          // 保存即序列化
+```
+
+但命名不是 `JI_*.bin`。`JI_` 这个常量虽在 Types.h 定义了，但全代码库无引用，是死代码。
+
+---
+
+### Q4: JI_\<JobName\>.bin 和 J_\<JobName\>.bin 不一样吧？
+
+**对，实际文件名是 `J_<作业名>.bin`，不是 `JI_<作业名>.bin`。**
+
+`J_` 前缀来自 `Types.h:124` 的 `JOB_PREFIX "J_"`，在作业创建时直接拼入作业名：
+
+```cpp
+// ATCommandSet.cpp:2660
+jobstr = JOB_PREFIX + datetime + SC_POSTFIX;
+// → "J_20250527143022_SC"
+```
+
+`JI_`（`JOB_BIN_PREFIX`）虽在 Types.h:79 定义了，但全代码库没有任何 `.cpp/.h` 文件使用它。
+
+---
+
+### Q5: Feedback 文件在队列目录下吗？
+
+**不在。Feedback 文件位于项目目录下的 Block 文件夹中，不在 Pending/Running/Completed 队列目录。**
+
+```cpp
+// TaskCommandSet.cpp:32
+feedbackfile = MAKE_FEEDBAK_BIN_FILE(dir, job);
+// dir = blockpath = "<Project>/<Block>/"
+// → "<Project>/<Block>/JF_J_<timestamp>_SC.bin"
+```
+
+队列目录下只有 `J_<作业名>.bin`（Job 文件）。Feedback 是 Block 的附属文件。
+
+---
+
+### Q6: 完整的两套目录布局是什么样的？
+
+```
+引擎队列目录 (EngineJobQueue):
+  Pending/High/ → J_<timestamp>_SC.bin    ← 只有 Job 文件
+  Running/      → J_<timestamp>_SC.bin
+  Completed/    → J_<timestamp>_SC.bin
+  Failed/       → J_<timestamp>_SC.bin
+  Cancelled/    → J_<timestamp>_SC.bin
+
+项目/Block 目录:
+  <Project>/<Block>/
+    ├── <Block>.bbin                      ← Block 主文件
+    ├── JF_J_<timestamp>_SC.bin           ← Feedback (IPC 通道)
+    ├── JT_J_<timestamp>_SC.bin           ← TimeSum 耗时统计
+    ├── BI_*.bin                          ← AT Data (不含连接点)
+    ├── CP.bin                            ← Tiepoints 连接点
+    ├── SCB.bin / SCSFR.bin / OD.bin      ← AT 结果数据
+    └── J_<timestamp>_SC/                 ← 作业名作为子目录
+        └── TI_0.bin, TI_1.bin...         ← Task 定义文件
+```
+
+---
+
+### Q7: 任务完成后的结果保存在哪里？
+
+结果保存在**项目目录下的 Block 文件夹**里。外部 Reconstruction 库在执行过程中直接写盘：
+
+| 结果 | 文件 | 数据结构 | 写入方 |
+|------|------|----------|--------|
+| 相机内参+影像位姿 | `SCB.bin` | `ATBlockBinFile` → `ATItemData[]` | 外部库 / `ExportATBinaryWithoutTiepoints()` |
+| 评分/视锥体数据 | `SCSFR.bin` | — | 外部库 / `ExportATBinary()` |
+| 原始数据+更新位姿 | `OD.bin` | `OriBinFile` → `ImageData[]` + `CameraData[]` | `SaveSourceDataBinary()` |
+| 连接点云 | `CP.bin` | Tiepoints 二进制 | `ExportTiepointsBinary()` |
+| 影像位置列表 | `PL.bin` / `PL.json` | `POSItem[]` | `SaveImagePosListBin/Json()` |
+| 网格/点云产品 | `Reconstruction_<id>/Productions/` | — | 外部重建引擎 |
+
+---
+
+### Q8: 结果涉及哪些数据结构？
+
+```
+OriBinFile (OD.bin)           ← "SOURCE-FILE-3MO"
+  ├── CoordinateData          ← 坐标系
+  ├── CameraData[]            ← 内参 (id, params[12], projection_model...)
+  └── ImageData[]             ← 位姿 (R[9], C[3], prior_R/C, exif...)
+
+ATBlockBinFile (SCB.bin)      ← "ATBLOCK-FILE-3MO"
+  └── ATItemData[]
+        ├── SRSItemData[]     ← 空间参考
+        ├── ATCameraData[]    ← 影像组+位姿
+        ├── GCPData[]         ← 控制点 (3D + 2D 量测)
+        └── UserPointVecData[]← 用户连接点
+
+BLKBinFile (.bbin)            ← "BBLK-FILE-3MO" (Block 元数据总容器)
+  ├── 引用 SCB.bin / CP.bin 路径
+  └── reconstructionDataVec[]: blk_recontruction_info_s
+        └── production_infos_[]: blk_reconst_production_info_s
+              ├── id_, name_
+              └── options_: production_option_s (格式/路径)
+```
+
+---
+
+### Q9: 架构分层是怎样的？
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│  TaskProcess.h — 业务逻辑层 (in-memory)                       │
+│                                                              │
+│  JobFullInfo_s  JobFeedBack_s  TaskGraph_s  Task_s ...      │
+│  各自持有 WriteToBin() / LoadFromBin() / load() / save()    │
+│                                                              │
+│  WriteToBin() 内部:                                          │
+│    1. new DataStruct.h 对应 struct                           │
+│    2. 逐字段拷贝成员值                                        │
+│    3. 调用 DataStruct.Serialize(out)                         │
+│                          │                                    │
+│                          ▼                                    │
+├─────────────────────────────────────────────────────────────┤
+│  DataStruct.h — 文件格式层 (on-disk)                          │
+│                                                              │
+│  FeedBackFile  JobListFile  SPTaskInfoFile  BLKBinFile      │
+│  ATBlockBinFile  OriBinFile  TaskTimeFile ...               │
+│                                                              │
+│  每个 struct:                                                │
+│    1. 固定魔数头 (如 "FEED-FILE-3MO")                         │
+│    2. 内嵌 ByteCrypt (XOR 0xAB)                              │
+│    3. Serialize(out) / Deserialize(in)                       │
+└─────────────────────────────────────────────────────────────┘
+```
+
+每次 BIN 写入的链路：
+
+```
+TaskProcess.h 业务层            →    DataStruct.h 文件格式层     →    磁盘文件
+────────────────────────────────────────────────────────────────────────────
+JobFeedBack_s::WriteToBin()     →    FeedBackFile::Serialize()   →    JF_*.bin
+JobFullInfo_s::WriteToBin()     →    JobListFile::Serialize()    →    J_*.bin
+ATTimeSummary_s::WriteToBin()   →    TaskTimeFile::Serialize()   →    JT_*.bin
+(ATTaskInfo / TaskDef.h)        →    SPTaskInfoFile::Serialize() →    TI_*.bin
+(BlockObject::Task_Info)        →    BLKBinFile::Serialize()     →    .bbin
+(BlockObject)                   →    ATBlockBinFile::Serialize() →    SCB.bin
+(BlockObject)                   →    OriBinFile::Serialize()     →    OD.bin
+```
+
+---
+
+### Q10: JobFullInfo_s 和 JobInfo_s 有什么区别？
+
+| | `JobInfo_s` | `JobFullInfo_s` |
+|---|---|---|
+| **定义** | `TaskProcess.h:266` | `TaskProcess.h:4719` |
+| **字段** | `ProjectPath`, `ItemPath` (4 个 string) | `JobName` + `TaskGraph_s tg` (完整任务图) |
+| **作用** | 仅存项目路径和 Block 路径，最轻量元信息 | 作业的完整序列化单元，可直接存为 `J_*.bin` |
+| **嵌套** | 嵌在 `TaskGraph_s` 内 (`tg.job`) | 最外层容器，包含 `TaskGraph_s` |
+| **对应文件** | 无独立文件 | `J_<作业名>.bin` |
+
+```
+JobFullInfo_s           ←── 磁盘文件 J_*.bin
+  ├─ JobName
+  └─ TaskGraph_s tg
+       ├─ JobInfo_s job  ←── 只有 ProjectPath + ItemPath
+       ├─ RunInfo_s runinfo
+       ├─ JobFeedBack_s feedback
+       └─ tasksmap
+```
+
+---
+
+### Q11: 一个 J_\*.bin 文件的完整生命周期是怎样的？
+
+**Phase 1: 创建** — `TaskCommandSet::CreateJobAndFeedbackFiles` (TaskCommandSet.cpp:38-62)
+
+```
+JobFullInfo_s jobinfo;
+jobinfo.tg.feedback.Status = STATUS_PENDDING;
+jobinfo.SetPendingInfo(type, job, projectpath, itempath, runinfo);  // 创建 Task_0
+jobinfo.save(".../Pending/High/J_20250527_SC.bin");
+  └→ WriteToBin()
+       └→ JobListFile 逐字段拷贝 → Serialize("JLIST-FILE-3MO" + XOR 0xAB) → 落盘
+```
+
+**Phase 2: Engine 获取并更新为 RUNNING** — `CallEngine.cpp:1883-1897`
+
+```
+JobFullInfo_s jobinfo(".../Running/J_20250527_SC.bin");  // 加载
+jobinfo.tg.tasksmap.at(id).Status = STATUS_RUNNING;       // 修改
+jobinfo.save(".../Running/J_20250527_SC.bin");            // 覆盖写回
+```
+
+**Phase 3: Task 进程读取** — `MoldAITask.cpp:327`
+
+```
+curjob.load(".../Running/J_20250527_SC.bin");  // 只读，获取任务信息
+// 进度通过 cbProgress() → JF_*.bin 反馈
+```
+
+**Phase 4: 完成 — 移目录 + 终态写入** — `CallEngine.cpp:2672-2686`
+
+```
+jobinfo.tg.tasksmap.at(taskid).Status = STATUS_COMPLETE;
+jobinfo.save(".../Completed/J_20250527_SC.bin");  // 写到 Completed/
+File::RemoveFile(".../Running/J_20250527_SC.bin"); // 删旧文件
+```
+
+整个过程 `JobFullInfo_s ↔ JobListFile ↔ J_*.bin` 是唯一的数据流通道。
+
+---
+
+### Q12: JobInfoData 是做什么的？
+
+`JobInfoData` (DataStruct.h:1762) 是 `JobListFile` 内部的一个子结构，只存两个路径：
+
+```cpp
+struct JobInfoData {
+    std::string projectPath;  // 项目文件路径
+    std::string itemPath;     // Block 路径
+};
+```
+
+它是 `JobListFile` (J_\*.bin 的磁盘格式) 的组成部分之一，数据来源是 `JobFullInfo_s` 内嵌的 `JobInfo_s`：
+
+```cpp
+// TaskProcess.h:4883
+jobListFile.jobInfoData.projectPath = tg.job.ProjectPath;
+jobListFile.jobInfoData.itemPath    = tg.job.ItemPath;
+```
+
+```
+JobListFile
+  ├─ jobName
+  ├─ jobInfoData      ← 就这两个路径，告诉 Engine/Task 操作的是哪个数据
+  ├─ runInfoData
+  ├─ feedBackData
+  └─ taskVec[]
+```
+
+职责单一：让 `J_*.bin` 文件自包含地指向它所操作的项目和 Block。
