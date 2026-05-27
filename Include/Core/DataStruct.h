@@ -1756,7 +1756,7 @@ struct FeedBackFile {
 
         feedBackData.Deserialize(in);
         return true;
-    };
+    }
 };
 
 struct JobInfoData {

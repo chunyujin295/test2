@@ -890,3 +890,364 @@ JobListFile
 ```
 
 职责单一：让 `J_*.bin` 文件自包含地指向它所操作的项目和 Block。
+
+---
+
+## 13. 完整端到端流程：从 UI 参数到任务完成
+
+### 13.1 Phase 1: 用户在 UI 配置参数
+
+入口：`PosSigmaDia::slot_getParam()` (PosSigmaDia.cpp:674)
+
+```
+PosSigmaDia 对话框
+  ├─ 关键点密度下拉    → at_options_.feature_num           (20000)
+  ├─ 对齐模式单选      → at_options_.align_mode            (GCP / POS / 任意)
+  ├─ 像对选择模式      → at_options_.reconstruct_mode      (Normal / Sequential)
+  ├─ BA 策略下拉 × 6   → at_options_.sfmsettings.bapolicies
+  │     ├─ tiepoints_policy_  (Compute / Adjust / Keep)
+  │     ├─ pos_policy_        (Compute / Adjust / Keep)
+  │     ├─ f_policy_          焦距策略
+  │     ├─ ppa_policy_        主点策略
+  │     ├─ rdis_policy_       径向畸变策略
+  │     └─ tdis_policy_       切向畸变策略
+  ├─ 位置精度单选      → at_options_.sfmsettings.pos_sigma  (2,2,5)
+  ├─ 重建模式          → at_options_.reconstruct_mode
+  └─ ...其他参数
+
+  全部封入: ATOptions at_options_  (ATOptions.h:192)
+```
+
+点击确定，回到 `ATTabWgt.cpp:1984`：
+
+```cpp
+SubmitATWithDefinition(at_options);  // 带着 ATOptions 进入提交流程
+```
+
+---
+
+### 13.2 Phase 2: 参数分两路持久化
+
+**路 A — Block 长期存储** (ATTabWgt.cpp:2288-2304)
+
+拷贝 `ATOptions` 到 Block 的内部结构，随项目保存持久化到 `.bbin`。下次打开项目时参数还在。
+
+```cpp
+auto& task = newblock->GetTaskInfoMutual();     // BlockObject::Task_Info&
+task.at_options = at_options;                    // ATOptions → Block (BlockObject.h:117)
+task.keyMaxImgNum = options.keyMaxImgNum;
+task.matchMaxImgNum = options.matchMaxImgNum;
+```
+
+**路 B — 生成 Job + Task + Feedback 文件** (ATCommandSet.cpp:2655 → TaskCommandSet.cpp:19)
+
+```cpp
+// ① 创建 TI_0.bin（Task 定义文件）
+task_info_s task(base, meta);
+task.at_options_ = taskinfo.at_options;          // ATOptions → task_info_s (TaskInfo.h:152)
+task.WriteToBin("Block/J_20250527_SC/TI_0.bin");
+//   内部映射:
+//     ATOptions.feature_num        → ATSettingData.keyNum            (DataStruct.h:670)
+//     ATOptions.sfmsettings.sfm_mode → ATSettingData.mode
+//     ATOptions.sfmsettings.bapolicies.tiepoints_policy_ → ATSettingData.tiepoints_policy
+//     ... (TaskInfo.h:196-257 逐字段拷贝)
+//     ATSettingData → SPTaskInfoFile.Serialize("TASKDEF-FILE-3MO" + XOR 0xAB) → 落盘
+
+// ② 创建 J_20250527_SC.bin（Job 文件）
+JobFullInfo_s jobinfo;
+jobinfo.tg.feedback.Status = STATUS_PENDDING;
+jobinfo.SetPendingInfo(type, job, projectpath, itempath, runinfo);
+//   SetPendingInfo 内部 (TaskProcess.h:3660):
+//     → 创建 Task_0 {Id=0, Type=ATSTARTTYPE, Status=PENDDING}
+//     → 写入 tasksmap[0]
+jobinfo.save(".../Pending/High/J_20250527_SC.bin");
+//   └→ WriteToBin()
+//        └→ JobListFile 逐字段拷贝 → Serialize("JLIST-FILE-3MO" + XOR 0xAB) → 落盘
+
+// ③ 创建 JF_*.bin（Feedback 文件）
+JobFeedBack_s feedback;
+feedback.Status = STATUS_PENDDING;
+feedback.Percent = 0;
+feedback.save_with_retry("Block/JF_J_20250527_SC.bin");
+//   └→ WriteToBin()
+//        └→ FeedBackFile → Serialize("FEED-FILE-3MO" + XOR 0xAB) → 落盘
+
+// ④ 创建 JT_*.bin（TimeSum 文件）
+ATTimeSummary_s attimesum;
+attimesum.runinfo = jobinfo.tg.runinfo;
+attimesum.save("Block/JT_J_20250527_SC.bin");
+//   └→ WriteToBin()
+//        └→ TaskTimeFile → Serialize("TTIME-FILE-3MO" + XOR 0xAB) → 落盘
+```
+
+此时磁盘上的文件布局：
+
+```
+引擎队列:
+  .../Pending/High/
+    └── J_20250527_SC.bin        ← JobFullInfo_s (STATUS_PENDDING, Task_0 就绪)
+
+项目/Block:
+  <Project>/Block/
+    ├── <Block>.bbin             ← Block 元数据 (含 Task_Info.at_options)
+    ├── JF_J_20250527_SC.bin     ← JobFeedBack_s (STATUS_PENDDING, Percent=0)
+    ├── JT_J_20250527_SC.bin     ← ATTimeSummary_s (空)
+    └── J_20250527_SC/
+         └── TI_0.bin            ← SPTaskInfoFile (ATSettingData + fun_name="RunGenTasks")
+```
+
+---
+
+### 13.3 Phase 3: Engine 调度循环
+
+Engine 主循环 `searchPendingJobThread2` (CallEngine.cpp:2263-2337) 是一个无限循环，每轮执行：
+
+```
+while (running) {
+    ┌─────────────────────────────────────────────────────────────────┐
+    │ 步骤 1: GetRunningTaskInRunningJob()                            │
+    │   (CallEngine.cpp:1446)                                         │
+    │                                                                 │
+    │   扫描 Running/ 下所有 J_*.bin 文件                             │
+    │   对每个文件:                                                    │
+    │     JobFullInfo_s jobinfo(jobFilePathString);  // 加载          │
+    │     → 读 Feedback 检查当前任务状态                               │
+    │     → 有已完成/失败 → 移动 J_*.bin 到 Completed/Failed/Cancelled │
+    │     → 有未完成任务 → GetFirstPendingTaskId()                    │
+    │         → 找到 TI_*.bin 路径，返回给调用方                       │
+    │     → 没有运行中的 → 返回 AI3D_FAIL                             │
+    ├─────────────────────────────────────────────────────────────────┤
+    │ 步骤 2: GetPendingJob()  (仅当步骤1无运行中作业时)              │
+    │   (CallEngine.cpp:1346)                                         │
+    │                                                                 │
+    │   扫描 Pending/High → Normal → Low                              │
+    │   对每个 J_*.bin:                                               │
+    │     → 尝试获取 .lock 文件排他锁 (FopenDenyWriteLockUtf8)        │
+    │     → 失败 → 被其他 Engine 处理中，跳过                          │
+    │     → 成功 → 移动 J_*.bin: Pending → Running                    │
+    │     → gotNewPendingJobFile = true                               │
+    │     → 从 TaskGraph 获取第一个待处理 Task，找到 TI_*.bin 路径     │
+    │     → break                                                     │
+    ├─────────────────────────────────────────────────────────────────┤
+    │ 步骤 3: ExecTaskFileV2()  (CallEngine.cpp:2493)                 │
+    │                                                                 │
+    │   ① 加载 TI_*.bin:                                              │
+    │       ATTaskInfo atparam;                                       │
+    │       atparam.load(fileName);  // SPTaskInfoFile → ATTaskInfo   │
+    │       function = atparam.task_.fun_name_; // "RunSfM"           │
+    │                                                                 │
+    │   ② 如果是 Task_0 (HasTaskDef0):                                │
+    │       → 拆分子任务: TI_0 → TI_1, TI_2, TI_3...                 │
+    │       → 每个子任务对应一个 StepAT 阶段                           │
+    │       → 在当前 Job 的 J_*.bin 中更新 tasksmap                  │
+    │                                                                 │
+    │   ③ 更新 Job 状态为 RUNNING:                                    │
+    │       jobinfo.tg.tasksmap.at(id).Status = STATUS_RUNNING;       │
+    │       jobinfo.tg.tasksmap.at(id).runinfo = runinfo;             │
+    │       jobinfo.tg.feedback.Status = STATUS_RUNNING;              │
+    │       jobinfo.save(".../Running/J_xxx.bin"); // 覆盖写回        │
+    │                                                                 │
+    │   ④ 启动子进程:                                                 │
+    │       path.append("/MoldAITask.exe");                           │
+    │       argumentList << TI_1.bin路径;                             │
+    │       process.start(path, argumentList);                        │
+    │       process.waitForFinished();  // ← 阻塞等待                 │
+    ├─────────────────────────────────────────────────────────────────┤
+    │ 步骤 4: ExecTaskPostHandle()  (CallEngine.cpp:2454)             │
+    │                                                                 │
+    │   ① 加载 Feedback:                                              │
+    │       feadback.load_with_retry(feedback_file);                  │
+    │       → 读取 Status / Percent / TaskRetVal                     │
+    │                                                                 │
+    │   ② 更新 Job 文件:                                              │
+    │       jobinfo.tg.tasksmap.at(taskid).Status = STATUS_COMPLETE;  │
+    │       jobinfo.tg.tasksmap.at(taskid).Percent = 100;             │
+    │       jobinfo.tg.runinfo.runninginfo.EndTime = datetime;        │
+    │                                                                 │
+    │   ③ 导出耗时:                                                   │
+    │       ExportTimeSum(jobinfo);  // → JT_*.bin                   │
+    │                                                                 │
+    │   ④ 移动 Job 文件 → 生命周期完成:                               │
+    │       jobinfo.save(".../Completed/J_xxx.bin");                  │
+    │       File::RemoveFile(".../Running/J_xxx.bin");                │
+    └─────────────────────────────────────────────────────────────────┘
+}
+```
+
+---
+
+### 13.4 Phase 4: Task 进程执行算法
+
+`MoldAITask.exe TI_1.bin` 启动，进入 `execTaskFile2Only()` (MoldAITask.cpp:541)：
+
+```cpp
+int execTaskFile2Only(std::string fileName) {
+
+    // ① 加载 Task 定义文件
+    ATTaskInfo atparam;
+    atparam.load(fileName);  // TI_1.bin → SPTaskInfoFile.Deserialize()
+    std::string function = atparam.task_.fun_name_;  // 如 "RunSfM"
+
+    // ② 从 Task 中解析项目路径，定位相关文件
+    currentblockpath = atparam.projectFile_;
+    currentblock      = atparam.blockItem_;
+    jobname           = atparam.job_;
+
+    // ③ 定位 Feedback 文件路径（项目/Block目录，非队列目录）
+    std::string path = GetParentDir(currentblockpath) + "/" + currentblock;
+    current_feedback_file = path + "/JF_" + jobname + ".bin";
+
+    // ④ 定位 Job 文件路径（队列 Running 目录）
+    current_job_file = EngineJobQueue + "/Running/" + jobname + ".bin";
+
+    // ⑤ 算法调度
+    if (function == "RunGenTasks")
+        resultCode = RunGenTasks(strall, cb);
+    else if (function == "RunFeatureDetection")
+        resultCode = RunFeatureDetection(strall, cb);
+    else if (function == "RunMatchPairs")
+        resultCode = RunMatchPairs(strall, cb);
+    else if (function == "RunPairSelection")
+        resultCode = RunPairSelection(strall, cb);
+    else if (function == "RunSfM")
+        resultCode = RunSfM(strall, cb);
+    else if (function == "RunReconstruction")
+        resultCode = RunReconstruction(strall, cb);
+    else if (function == "RunBatchPrepare")
+        resultCode = RunBatchPrePare(strall, cb);
+
+    // ⑥ 算法执行期间，cbProgress() 回调持续写 Feedback:
+    //    JobFeedBack_s feedback;
+    //    feedback.Percent = currentPercent;
+    //    feedback.Msg = "keypoints extracting";
+    //    feedback.save_with_retry(current_feedback_file, false);
+    //      └→ FeedBackFile.Serialize("FEED-FILE-3MO" + XOR) → JF_*.bin
+
+    // ⑦ 算法内部 → 外部 Reconstruction 库直接写结果:
+    //    SCB.bin   ← ATBlockBinFile   (相机内参 + 每张影像的 R/C 位姿)
+    //    CP.bin    ← Tiepoints 二进制  (三维连接点云)
+    //    OD.bin    ← OriBinFile       (原始数据 + 更新后的相机位姿)
+    //    SCSFR.bin ← 评分/视锥体数据
+    //    PL.bin    ← POSItem[]        (影像位置列表)
+
+    // ⑧ 算法完成后，读 Feedback 确认最终状态
+    JobFeedBack_s feedback;
+    feedback.load(current_feedback_file);
+    feedback.TaskRetVal = resultCode;
+    feedback.save(current_feedback_file);  // 写入最终状态
+}
+```
+
+---
+
+### 13.5 Phase 5: Engine 收尾
+
+`ExecTaskFileV2()` 中 `process.waitForFinished()` 返回后，调用 `ExecTaskPostHandle()` (CallEngine.cpp:2454)：
+
+```
+① 读 Feedback 获取终态
+   feadback.load_with_retry(feedback_file);
+   → Status = STATUS_COMPLETE, Percent = 100
+
+② 更新 Job 最终状态
+   jobinfo.tg.tasksmap.at(taskid).Status = STATUS_COMPLETE;
+   jobinfo.tg.feedback = feadback;
+   jobinfo.save(runningJobPath + "/" + jobname + ".bin");
+
+③ 导出耗时统计
+   ExportTimeSum(jobinfo);
+   → ATTimeSummary_s → JT_*.bin
+
+④ 移动 Job 文件到 Completed 目录
+   jobinfo.save(completedJobPath + "/" + jobname + ".bin");
+   File::RemoveFile(runningJobPath + "/" + jobname + ".bin");
+
+⑤ 如果有下一个子任务 → 循环回 Phase 3 步骤 1
+   如果所有子任务完成 → 作业结束
+```
+
+---
+
+### 13.6 完整时序图
+
+```
+UI               Engine                         Task 进程              Reconstruction库
+│                  │                               │                       │
+│ ① 用户配置参数   │                               │                       │
+├─ ATOptions ──→   │                               │                       │
+│                  │                               │                       │
+│ ② 提交          │                               │                       │
+├─ Block.bbin     │                               │                       │
+├─ J_*.bin ────→ Pending/                         │                       │
+├─ TI_0.bin ───→ Block/J_xxx/                     │                       │
+├─ JF_*.bin ───→ Block/                           │                       │
+│                  │                               │                       │
+│                  │ ③ 扫描发现新Job                │                       │
+│                  ├─ J_*.bin Pending → Running    │                       │
+│                  ├─ 加载 Job + Task               │                       │
+│                  ├─ 拆分子任务,写 TI_1.bin        │                       │
+│                  ├─ jobinfo.save()               │                       │
+│                  │                               │                       │
+│                  │ ④ 启动 MoldAITask.exe ────────→│                       │
+│                  │                               │                       │
+│                  │ ⑤ 轮询 Feedback               │                       │
+│                  │ ←── load_with_retry() ────────┤ cbProgress()         │
+│                  │     Percent: 0→30→60→90...   │ 写 JF_*.bin          │
+│                  │                               │                       │
+│                  │                               │ ⑥ RunSfM() ──────────→│
+│                  │                               │                       │写SCB.bin
+│                  │                               │                       │写CP.bin
+│                  │                               │                       │写OD.bin
+│                  │                               │                       │
+│                  │                               │ ⑦ 算法完成            │
+│                  │                               │ JF_*.bin:            │
+│                  │                               │   Status=COMPLETE    │
+│                  │                               │   Percent=100        │
+│                  │                               │                       │
+│                  │ ⑧ ExecTaskPostHandle          │                       │
+│                  ├─ 读 Feedback: COMPLETE        │                       │
+│                  ├─ jobinfo.save()               │                       │
+│                  ├─ ExportTimeSum() → JT_*.bin   │                       │
+│                  ├─ J_*.bin → Completed          │                       │
+│                  │                               │                       │
+│                  │ ⑨ 还有子任务? → 循环回③       │                       │
+│                  │    全部完成? → 作业结束        │                       │
+▼                  ▼                               ▼                       ▼
+```
+
+---
+
+### 13.7 各阶段涉及的数据结构速查表
+
+| 阶段 | 发生位置 | 输入结构 | 输出结构 | 磁盘文件 |
+|------|----------|----------|----------|----------|
+| UI 配置 | PosSigmaDia.cpp:674 | UI 控件值 | `ATOptions` | — |
+| Block 持久化 | ATTabWgt.cpp:2288 | `ATOptions` | `BlockObject::Task_Info` | `.bbin` |
+| 生成 Job | TaskCommandSet.cpp:38 | `ATOptions`, 路径 | `JobFullInfo_s` → `JobListFile` | `J_*.bin` |
+| 生成 Task | ATCommandSet.cpp:2736 | `ATOptions` | `task_info_s` → `ATSettingData` → `SPTaskInfoFile` | `TI_0.bin` |
+| 生成 Feedback | TaskCommandSet.cpp:23 | 初始值 | `JobFeedBack_s` → `FeedBackFile` | `JF_*.bin` |
+| Engine 加载 Job | CallEngine.cpp:1506 | `J_*.bin` | `JobFullInfo_s` ← `JobListFile` | — |
+| Engine 拆分 Task | ExecTaskFileV2 | `JobFullInfo_s` | `TI_1.bin`, `TI_2.bin`... | `TI_*.bin` |
+| Task 执行 | MoldAITask.cpp:541 | `TI_*.bin` | `ATTaskInfo` | — |
+| Task 写进度 | MoldAITask.cpp:393 | `JobFeedBack_s` | `FeedBackFile` | `JF_*.bin` |
+| 算法写结果 | Reconstruction 库 | 计算结果 | `ATBlockBinFile` / `OriBinFile` | `SCB.bin` / `CP.bin` / `OD.bin` |
+| Engine 收尾 | CallEngine.cpp:2791 | `JobFullInfo_s` | 更新后 `JobListFile` + `TaskTimeFile` | `J_*.bin` (Completed) + `JT_*.bin` |
+
+---
+
+### 13.8 关键代码位置索引
+
+| 模块 | 文件 | 关键行号 |
+|------|------|----------|
+| UI 参数收集 | `Src/Gui/PosSigmaDia.cpp` | 674 (slot_getParam) |
+| UI 提交流程 | `Src/Gui/ATTabWgt.cpp` | 1897, 2246, 2288 |
+| AT 参数结构 | `Include/Core/ATOptions.h` | 192 |
+| BIN 参数结构 | `Include/Core/DataStruct.h` | 670 (ATSettingData) |
+| Task 构建 | `Include/Core/TaskInfo.h` | 138, 159 (WriteToBin) |
+| Block 内 Task_Info | `Include/Core/BlockObject.h` | 81, 117 |
+| 创建 Job+Feedback | `Src/Core/TaskCommandSet.cpp` | 19 |
+| 创建 Task+AT 文件 | `Src/Core/ATCommandSet.cpp` | 2381, 2655 |
+| 业务数据模型 | `Include/Util/TaskProcess.h` | 266, 1422, 2098, 3541, 4719 |
+| 引擎主循环 | `App/Engine/CallEngine.cpp` | 2263 (主循环), 1446 (GetRunningTask), 1346 (GetPendingJob), 2493 (ExecTaskFileV2), 2454 (ExecTaskPostHandle) |
+| Task 进程入口 | `App/Task/MoldAITask.cpp` | 541 (execTaskFile2Only), 308 (cbProgress) |
+| 算法调度 | `App/Task/MoldAITask.cpp` | 700-744 |
